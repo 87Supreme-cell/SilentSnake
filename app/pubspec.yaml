@@ -10,6 +10,9 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  # HMAC-SHA256 for the API handshake (ADR-0003, ADV-0034). Approved by Ronin 2026-12-01.
+  # Pure Dart, no dependencies of its own. Exact pin (dependencies.json version_policy).
+  crypto: 3.0.8
 
 dev_dependencies:
   flutter_test:

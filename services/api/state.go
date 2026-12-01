@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -12,7 +13,12 @@ var errSchema = errors.New("not a silentsnake.capture/1 event")
 const (
 	maxRecentFlows  = 500
 	maxRecentEvents = 500
-	trafficMinutes  = 60
+	// Ended flagged flows are kept apart from the count-based recent ring, so churn of
+	// harmless flows cannot evict them while they still count (ADV-0038 a).
+	maxFlaggedRecent = 500
+	// Bounds duration_ms from the engine before it becomes a time.Duration (gosec G115).
+	maxDurationMS  = uint64(10 * 365 * 24 * time.Hour / time.Millisecond)
+	trafficMinutes = 60
 	// Engine-level findings count toward the overall score for this long.
 	engineSignalTTL = 10 * time.Minute
 	// Overall risk considers flows seen within this window.
@@ -22,6 +28,7 @@ const (
 // Flow is one connection as the dashboard sees it.
 type Flow struct {
 	ID               uint64    `json:"flow_id"`
+	Run              uint64    `json:"run"` // engine run; flow_id restarts at 1 each run (ADV-0044 2)
 	Proto            string    `json:"proto"`
 	Direction        string    `json:"direction"`
 	Initiator        *Endpoint `json:"initiator"`
@@ -70,6 +77,12 @@ type Engine struct {
 	Incomplete     bool      `json:"incomplete"`
 	LastError      string    `json:"last_error,omitempty"`
 	EventsRejected uint64    `json:"events_rejected"`
+	// Liveness and history (ADV-0038 b, ADV-0039): when the last event arrived, how often the
+	// engine restarted, and the last failure, which a restart does not erase.
+	LastEventAt   time.Time `json:"last_event_at,omitzero"`
+	Restarts      uint64    `json:"restarts"`
+	LastFailure   string    `json:"last_failure,omitempty"`
+	LastFailureAt time.Time `json:"last_failure_at,omitzero"`
 }
 
 // State aggregates the capture stream. All methods are safe for concurrent use.
@@ -79,6 +92,8 @@ type State struct {
 	engine    Engine
 	active    map[uint64]*Flow
 	recent    []*Flow // ended, newest last
+	flagged   []*Flow // ended and flagged, newest last (also in recent until evicted there)
+	run       uint64  // engine runs seen (engine_start events)
 	events    []LogEntry
 	buckets   []minuteBucket
 	lastBytes uint64
@@ -87,6 +102,21 @@ type State struct {
 	lastTrailing   uint64
 	trailingSeenAt time.Time
 	droppedSeenAt  time.Time
+	restartSeenAt  time.Time
+}
+
+// retire moves an ended flow into the recent ring and, if flagged, the flagged ring.
+func (s *State) retire(f *Flow) {
+	s.recent = append(s.recent, f)
+	if len(s.recent) > maxRecentFlows {
+		s.recent = s.recent[len(s.recent)-maxRecentFlows:]
+	}
+	if f.Status == "flagged" {
+		s.flagged = append(s.flagged, f)
+		if len(s.flagged) > maxFlaggedRecent {
+			s.flagged = s.flagged[len(s.flagged)-maxFlaggedRecent:]
+		}
+	}
 }
 
 func NewState(iface string, now func() time.Time) *State {
@@ -106,8 +136,20 @@ func (s *State) Apply(ev *CaptureEvent, ts time.Time) LogEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := LogEntry{Seq: ev.Seq, TS: ts, Type: ev.Type, Summary: ev.Summary, FlowID: ev.FlowID}
+	s.engine.LastEventAt = s.now()
 	switch ev.Type {
 	case "engine_start":
+		s.run++
+		if s.run > 1 {
+			// A restart. Flows open in the previous run are closed, not erased, so a
+			// flagged one keeps counting (ADV-0038 b).
+			s.engine.Restarts++
+			s.restartSeenAt = ts
+			for _, f := range s.active {
+				f.Ended, f.EndReason, f.LastSeen = true, "engine_restart", ts
+				s.retire(f)
+			}
+		}
 		s.engine.Running = true
 		s.engine.Version = ev.Version
 		s.engine.StartedAt = ts
@@ -116,7 +158,7 @@ func (s *State) Apply(ev *CaptureEvent, ts time.Time) LogEntry {
 		s.lastBytes, s.lastFlows, s.lastTrailing = 0, 0, 0
 	case "flow_start":
 		f := &Flow{
-			ID: ev.FlowID, Proto: ev.Proto, Direction: ev.Direction,
+			ID: ev.FlowID, Run: s.run, Proto: ev.Proto, Direction: ev.Direction,
 			Initiator: endpointCopy(ev.Initiator), Responder: endpointCopy(ev.Responder),
 			Service: ev.Service, ServerNameSource: ev.ServerNameSource,
 			Started: ts, LastSeen: ts, Summary: ev.Summary,
@@ -138,9 +180,10 @@ func (s *State) Apply(ev *CaptureEvent, ts time.Time) LogEntry {
 	case "flow_end":
 		f := s.active[ev.FlowID]
 		if f == nil { // started before we attached
-			f = &Flow{ID: ev.FlowID, Proto: ev.Proto, Direction: ev.Direction,
+			durMS := int64(min(ev.DurationMS, maxDurationMS)) // #nosec G115 -- bounded by maxDurationMS
+			f = &Flow{ID: ev.FlowID, Run: s.run, Proto: ev.Proto, Direction: ev.Direction,
 				Initiator: endpointCopy(ev.Initiator), Responder: endpointCopy(ev.Responder),
-				Service: ev.Service, Started: ts.Add(-time.Duration(ev.DurationMS) * time.Millisecond)}
+				Service: ev.Service, Started: ts.Add(-time.Duration(durMS) * time.Millisecond)}
 			if ev.ServerName != nil {
 				f.ServerName = *ev.ServerName
 			}
@@ -150,10 +193,7 @@ func (s *State) Apply(ev *CaptureEvent, ts time.Time) LogEntry {
 		f.Ended, f.EndReason, f.LastSeen = true, ev.Reason, ts
 		f.BytesOut, f.BytesIn = ev.InitBytes, ev.RespBytes
 		f.Summary = ev.Summary
-		s.recent = append(s.recent, f)
-		if len(s.recent) > maxRecentFlows {
-			s.recent = s.recent[len(s.recent)-maxRecentFlows:]
-		}
+		s.retire(f)
 	case "stats", "engine_stop":
 		s.applyCounters(ev, ts)
 		if ev.Type == "engine_stop" {
@@ -208,6 +248,7 @@ func (s *State) EngineFailed(msg string) {
 	defer s.mu.Unlock()
 	s.engine.Running = false
 	s.engine.LastError = msg
+	s.engine.LastFailure, s.engine.LastFailureAt = msg, s.now()
 }
 
 // Rejected counts an output line that was not a valid capture event.
@@ -261,21 +302,25 @@ func (s *State) Overview() Overview {
 	o := Overview{Engine: s.engine, ActiveFlows: len(s.active), GeneratedAt: now}
 	o.Traffic = append([]minuteBucket{}, s.buckets...)
 
-	// Overall risk: the riskiest flow seen within riskWindow, plus engine-level signals.
+	// Overall risk: the riskiest flow that is still open (whatever its age, ADV-0038 c) or
+	// ended within riskWindow (from the recent ring or the flagged ring, ADV-0038 a), plus
+	// engine-level signals. flagged_flows counts the same set.
 	top := 0
 	var reasons []string
 	dest := map[string]*Destination{}
-	consider := func(f *Flow) {
+	rate := func(f *Flow) {
 		if f.Status == "flagged" {
 			o.FlaggedFlows++
 		}
-		if now.Sub(f.LastSeen) <= riskWindow && f.Risk > top {
+		if f.Risk > top {
 			top = f.Risk
 			reasons = append([]string{}, f.Reasons...)
 			if len(reasons) > 0 {
 				reasons[0] = destName(f) + ": " + reasons[0]
 			}
 		}
+	}
+	addDest := func(f *Flow) {
 		d := dest[destName(f)]
 		if d == nil {
 			d = &Destination{Name: destName(f)}
@@ -284,11 +329,22 @@ func (s *State) Overview() Overview {
 		d.Bytes += f.BytesOut + f.BytesIn
 		d.Flows++
 	}
+	inRecent := make(map[*Flow]bool, len(s.recent))
 	for _, f := range s.active {
-		consider(f)
+		rate(f)
+		addDest(f)
 	}
 	for _, f := range s.recent {
-		consider(f)
+		inRecent[f] = true
+		addDest(f)
+		if now.Sub(f.LastSeen) <= riskWindow {
+			rate(f)
+		}
+	}
+	for _, f := range s.flagged {
+		if !inRecent[f] && now.Sub(f.LastSeen) <= riskWindow {
+			rate(f)
+		}
 	}
 	score := top
 	if !s.trailingSeenAt.IsZero() && now.Sub(s.trailingSeenAt) <= engineSignalTTL {
@@ -301,6 +357,13 @@ func (s *State) Overview() Overview {
 	}
 	if !s.engine.Running {
 		reasons = append(reasons, "the capture engine is not running, so nothing is being monitored")
+	}
+	if !s.restartSeenAt.IsZero() && now.Sub(s.restartSeenAt) <= engineSignalTTL {
+		r := fmt.Sprintf("the capture engine restarted (%d times so far); connections open at that moment were closed as engine_restart", s.engine.Restarts)
+		if s.engine.LastFailure != "" {
+			r += "; last failure: " + s.engine.LastFailure
+		}
+		reasons = append(reasons, r)
 	}
 	if score > 100 {
 		score = 100
@@ -342,8 +405,29 @@ func (s *State) Connections(state string, limit int) []Flow {
 		}
 	}
 	if state == "recent" || state == "all" {
-		for i := len(s.recent) - 1; i >= 0; i-- {
-			out = append(out, *s.recent[i])
+		// Recent ring plus flagged flows that churn pushed out of it (ADV-0038 a). Flagged flows
+		// that still count toward the risk come first, so a flood of harmless flows can't push
+		// them past `limit`; then the rest, newest first.
+		now := s.now()
+		ended := append([]*Flow{}, s.recent...)
+		inRecent := make(map[*Flow]bool, len(s.recent))
+		for _, f := range s.recent {
+			inRecent[f] = true
+		}
+		for _, f := range s.flagged {
+			if !inRecent[f] {
+				ended = append(ended, f)
+			}
+		}
+		hot := func(f *Flow) bool { return f.Status == "flagged" && now.Sub(f.LastSeen) <= riskWindow }
+		sort.SliceStable(ended, func(i, j int) bool {
+			if hi, hj := hot(ended[i]), hot(ended[j]); hi != hj {
+				return hi
+			}
+			return ended[i].LastSeen.After(ended[j].LastSeen)
+		})
+		for _, f := range ended {
+			out = append(out, *f)
 		}
 	}
 	if len(out) > limit {

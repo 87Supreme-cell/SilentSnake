@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -58,13 +59,14 @@ const (
 
 func TestGuardRejections(t *testing.T) {
 	_, s := loaded(t)
-	tok := string(testToken)
+	tok := login(t, s)
 	cases := []struct {
 		name, method, target, remote, host, token string
 		want                                      int
 	}{
 		{"ok", "GET", "/v1/health", lo, host, tok, 200},
-		{"localhost host ok", "GET", "/v1/health", lo, "localhost:8765", tok, 200},
+		{"localhost host refused (ADV-0034)", "GET", "/v1/health", lo, "localhost:8765", tok, 403},
+		{"long-term token is not a bearer (ADV-0034)", "GET", "/v1/health", lo, host, string(testToken), 401},
 		{"non-loopback peer", "GET", "/v1/health", "10.0.0.5:5555", host, tok, 403},
 		{"ipv6 loopback peer", "GET", "/v1/health", "[::1]:5555", host, tok, 403},
 		{"rebinding host", "GET", "/v1/health", lo, "evil.example:8765", tok, 403},
@@ -77,6 +79,9 @@ func TestGuardRejections(t *testing.T) {
 		{"limit huge", "GET", "/v1/connections?limit=99999999999", lo, host, tok, 400},
 		{"bad state", "GET", "/v1/connections?state=x", lo, host, tok, 400},
 		{"unknown path", "GET", "/v1/nope", lo, host, tok, 404},
+		{"absolute-form target (ADV-0044 1)", "GET", "http://127.0.0.1:8765/v1/health", lo, host, tok, 400},
+		{"empty limit (ADV-0044 3)", "GET", "/v1/connections?limit=", lo, host, tok, 400},
+		{"empty state (ADV-0044 3)", "GET", "/v1/connections?state=", lo, host, tok, 400},
 	}
 	for _, c := range cases {
 		if w := do(t, s, c.method, c.target, c.remote, c.host, c.token); w.Code != c.want {
@@ -87,25 +92,27 @@ func TestGuardRejections(t *testing.T) {
 
 func TestRateLimit(t *testing.T) {
 	_, s := loaded(t)
+	tok := login(t, s)
 	now := fixedNow()
 	s.limiter = newTokenBucket(3, 1, func() time.Time { return now })
 	for i := 0; i < 3; i++ {
-		if w := do(t, s, "GET", "/v1/health", lo, host, string(testToken)); w.Code != 200 {
+		if w := do(t, s, "GET", "/v1/health", lo, host, tok); w.Code != 200 {
 			t.Fatalf("request %d: %d", i, w.Code)
 		}
 	}
-	if w := do(t, s, "GET", "/v1/health", lo, host, string(testToken)); w.Code != 429 {
+	if w := do(t, s, "GET", "/v1/health", lo, host, tok); w.Code != 429 {
 		t.Fatalf("4th request: got %d want 429", w.Code)
 	}
 	now = now.Add(time.Second)
-	if w := do(t, s, "GET", "/v1/health", lo, host, string(testToken)); w.Code != 200 {
+	if w := do(t, s, "GET", "/v1/health", lo, host, tok); w.Code != 200 {
 		t.Fatalf("after refill: %d", w.Code)
 	}
 }
 
 func TestOverviewRiskAndConnections(t *testing.T) {
 	_, s := loaded(t)
-	w := do(t, s, "GET", "/v1/overview", lo, host, string(testToken))
+	tok := login(t, s)
+	w := do(t, s, "GET", "/v1/overview", lo, host, tok)
 	var o Overview
 	if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil {
 		t.Fatal(err)
@@ -123,7 +130,7 @@ func TestOverviewRiskAndConnections(t *testing.T) {
 	if len(o.TopDestinations) == 0 || o.TopDestinations[0].Name != "example.com" || o.TopDestinations[0].Bytes != 5900 {
 		t.Fatalf("top = %+v", o.TopDestinations)
 	}
-	w = do(t, s, "GET", "/v1/connections?state=recent&limit=5", lo, host, string(testToken))
+	w = do(t, s, "GET", "/v1/connections?state=recent&limit=5", lo, host, tok)
 	var c struct{ Connections []Flow }
 	if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
 		t.Fatal(err)
@@ -219,6 +226,64 @@ func TestTokenFile(t *testing.T) {
 	if _, _, err := loadOrCreateToken(path); err == nil {
 		t.Fatal("accepted a world-readable token file")
 	}
+	// ADV-0043 (2): a symlink is refused without being followed.
+	link := filepath.Join(dir, "api-token-link")
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadOrCreateToken(link); err == nil {
+		t.Fatal("followed a symlinked token file")
+	}
+}
+
+func TestConnectionCap(t *testing.T) {
+	// ADV-0037: connections over the cap are closed at once; closing frees a slot.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	l := newLimitListener(ln, 2)
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	dial := func() net.Conn {
+		c, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	a, b := dial(), dial()
+	defer a.Close()
+	defer b.Close()
+	s1, s2 := <-accepted, <-accepted
+	over := dial()
+	defer over.Close()
+	_ = over.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := over.Read(make([]byte, 1)); err == nil {
+		t.Fatal("connection over the cap was not closed")
+	}
+	_ = s1.Close()
+	c3 := dial()
+	defer c3.Close()
+	select {
+	case s3 := <-accepted:
+		_ = s3.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("slot was not released by Close")
+	}
+	_ = s2.Close()
 }
 
 func FuzzQueryValidation(f *testing.F) {
@@ -226,6 +291,7 @@ func FuzzQueryValidation(f *testing.F) {
 		f.Add(s)
 	}
 	_, s := loaded(f)
+	tok := login(f, s)
 	s.limiter = newTokenBucket(1e12, 1e12, time.Now)
 	h := s.Handler()
 	f.Fuzz(func(t *testing.T, raw string) {
@@ -238,7 +304,7 @@ func FuzzQueryValidation(f *testing.F) {
 		}
 		// The full handler must answer 200 or 400 with JSON, never panic or 5xx.
 		r.RemoteAddr, r.Host = lo, host
-		r.Header.Set("Authorization", "Bearer "+string(testToken))
+		r.Header.Set("Authorization", "Bearer "+tok)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		if w.Code != 200 && w.Code != 400 {

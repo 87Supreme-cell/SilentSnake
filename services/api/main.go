@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -33,8 +34,13 @@ func main() {
 	listen := flag.String("listen", fmt.Sprintf("127.0.0.1:%d", defaultPort), "listen address (must be 127.0.0.1)")
 	flag.Parse()
 
-	if os.Geteuid() == 0 {
-		log.Fatal("refusing to run as root")
+	// ADV-0035: no root identity, no group 0, no capability in any set. Fails closed.
+	if err := checkSelfUnprivileged(); err != nil {
+		log.Fatal(err)
+	}
+	// ADV-0043 (1): no core dumps, not dumpable, before the token is read.
+	if err := hardenProcess(); err != nil {
+		log.Fatal(err)
 	}
 	port, err := loopbackPort(*listen)
 	if err != nil {
@@ -59,17 +65,24 @@ func main() {
 	defer stop()
 	state := NewState(*iface, time.Now)
 	hub := NewHub()
-	go (&Supervisor{Bin: *bin, Interface: *iface, State: state, Hub: hub}).Run(ctx)
+	supDone := make(chan struct{})
+	go func() {
+		defer close(supDone)
+		(&Supervisor{Bin: *bin, Interface: *iface, State: state, Hub: hub}).Run(ctx)
+	}()
 
 	ln, err := net.Listen("tcp4", *listen)
 	if err != nil {
 		log.Fatal(err)
 	}
+	if err := reserveIPv6Loopback(port); err != nil {
+		log.Fatal(err)
+	}
 	srv := &http.Server{
 		Handler:           NewServer(state, hub, token, port).Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       15 * time.Second, // ADV-0037: idle keep-alives are released sooner
 		MaxHeaderBytes:    16 << 10,
 	}
 	go func() {
@@ -79,8 +92,15 @@ func main() {
 		_ = srv.Shutdown(sctx)
 	}()
 	log.Printf("listening on http://%s (capture: %s on %s)", *listen, *bin, *iface)
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Serve(newLimitListener(ln, maxConns)); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
+	}
+	// Don't leave the capture engine running after the API exits: the cancelled context kills
+	// it, and the supervisor returns once it has been reaped.
+	select {
+	case <-supDone:
+	case <-time.After(3 * time.Second):
+		log.Print("capture engine did not stop within 3 s")
 	}
 }
 
@@ -100,6 +120,31 @@ func loopbackPort(addr string) (int, error) {
 	return port, nil
 }
 
+// reserveIPv6Loopback holds [::1]:port so another local user cannot squat it and receive
+// requests from clients that resolve a name to ::1 (ADV-0034 a). Every connection there is
+// closed at once: no HTTP is spoken. If the port is taken, refuse to start: someone may be
+// squatting. If the host has no IPv6, nobody can bind it either, so carry on.
+func reserveIPv6Loopback(port int) error {
+	ln, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port))
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return fmt.Errorf("[::1]:%d is already in use by another process; refusing to start (possible port squatting, ADV-0034)", port)
+		}
+		log.Printf("note: IPv6 loopback unavailable (%v); nothing to reserve", err)
+		return nil
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	return nil
+}
+
 // configDir returns $XDG_DATA_HOME/silentsnake/config (default ~/.local/share/...), creating
 // it 0700 if needed and refusing to use it if it or its parent is looser than 0700.
 func configDir() (string, error) {
@@ -111,9 +156,16 @@ func configDir() (string, error) {
 		}
 		base = filepath.Join(home, ".local", "share")
 	}
+	// ADV-0043 (4): the base itself (often ~/.local/share, 0755) must be ours and not
+	// writable by others, or another user could swap the silentsnake/ directory.
+	if fi, err := os.Stat(base); err == nil { // #nosec G703 -- base is the user's own XDG_DATA_HOME (absolute) or ~/.local/share, by design (CLAUDE.md section 2); owner and mode checked here
+		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() || fi.Mode().Perm()&0o022 != 0 {
+			return "", fmt.Errorf("%s must be owned by the current user and not writable by group or others; refusing to start", base)
+		}
+	}
 	root := filepath.Join(base, "silentsnake")
 	dir := filepath.Join(root, "config")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil { // #nosec G703 -- under the checked base, fixed names; each level is verified by private() below
 		return "", err
 	}
 	for _, d := range []string{root, dir} {
@@ -126,7 +178,7 @@ func configDir() (string, error) {
 
 // private checks that path is owned by us and has no group/other permissions.
 func private(path string, isDir bool) error {
-	fi, err := os.Lstat(path)
+	fi, err := os.Lstat(path) // #nosec G703 -- path is built from the checked base and fixed names; Lstat does not follow symlinks
 	if err != nil {
 		return err
 	}
@@ -143,9 +195,28 @@ func private(path string, isDir bool) error {
 }
 
 // loadOrCreateToken reads the 64-hex-char token, or creates one (32 random bytes) with 0600.
+// The existing file is opened with O_NOFOLLOW|O_NONBLOCK and checked on the open descriptor
+// (type, owner, mode) before anything is read, with a size cap (ADV-0043 2): no symlink is
+// followed, a FIFO cannot block startup, and there is no check-then-read race.
 func loadOrCreateToken(path string) ([]byte, bool, error) {
-	if b, err := os.ReadFile(path); err == nil {
-		if err := private(path, false); err != nil {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- fixed name in the 0700 config dir; O_NOFOLLOW, then type/owner/mode checked on the descriptor
+	if err == nil {
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			return nil, false, err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		switch {
+		case !fi.Mode().IsRegular():
+			return nil, false, fmt.Errorf("%s: not a regular file; refusing to start", path)
+		case !ok || int(st.Uid) != os.Getuid():
+			return nil, false, fmt.Errorf("%s: not owned by the current user", path)
+		case fi.Mode().Perm()&0o077 != 0:
+			return nil, false, fmt.Errorf("%s: permissions %o are looser than 0600; refusing to start", path, fi.Mode().Perm())
+		}
+		b, err := io.ReadAll(io.LimitReader(f, 128))
+		if err != nil {
 			return nil, false, err
 		}
 		t := strings.TrimSpace(string(b))
@@ -154,19 +225,19 @@ func loadOrCreateToken(path string) ([]byte, bool, error) {
 		}
 		return []byte(t), false, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, false, err
+		return nil, false, fmt.Errorf("%s: %w (a symlink is refused)", path, err)
 	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, false, err
 	}
 	t := hex.EncodeToString(raw)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600) // #nosec G304 -- fixed name in the 0700 config dir; O_EXCL|O_NOFOLLOW, mode 0600
 	if err != nil {
 		return nil, false, err
 	}
 	if _, err := f.WriteString(t + "\n"); err != nil {
-		f.Close()
+		_ = f.Close() // the write error is the one reported (gosec G104)
 		return nil, false, err
 	}
 	if err := f.Close(); err != nil {

@@ -5,15 +5,15 @@
 # The image tag is derived from the Containerfile hash, so any pin change forces a rebuild.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+. "$root/scripts/lib/container.sh"
 tag="silentsnake-dev:$(sha256sum "$root/dev/Containerfile" | cut -c1-12)"
-if ! podman image exists "$tag"; then
-  podman build --pull=missing -t "$tag" -f "$root/dev/Containerfile" "$root/dev"
-fi
+ctr_ensure_image "$tag" "$root/dev/Containerfile" "$root/dev"
+ctr_own_volumes "$tag" silentsnake-cargo-cache silentsnake-go-cache
 tty=(); [ -t 0 ] && tty=(-it)
-exec podman run --rm "${tty[@]}" \
-  --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+exec "$CTR" run --rm ${tty[@]+"${tty[@]}"} \
+  "${CTR_RUN_USER[@]}" \
   --security-opt no-new-privileges --cap-drop=all \
-  -v "$root:/work:Z" \
+  -v "$root:/work$CTR_VOL" \
   -v silentsnake-cargo-cache:/home/dev/.cargo-cache \
   -v silentsnake-go-cache:/home/dev/go \
   "$tag" "${@:-bash}"
