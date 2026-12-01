@@ -68,7 +68,7 @@ From `threat_model` in [`dependencies.json`](dependencies.json):
 | Tampered or malicious dependencies | Every dependency is pinned with hashes. `cargo-deny`, `cargo-audit` and `osv-scanner` gate every push. No new dependency without owner approval |
 | Leaked secrets | `gitleaks` scans the full history and the working tree in a pre-commit gate and in CI |
 | Evasion or blinding of the monitor | Red-team re-tests after every milestone (below). Drops and incomplete records are always reported, never hidden |
-| Local API abuse | Listens on 127.0.0.1 only (checks the peer and the Host header too), constant-time bearer token in a 0600 file, read-only GET, strict input validation, rate limit. Proven by `scripts/smoke-api.sh` in CI and fuzzed |
+| Local API abuse | Listens on 127.0.0.1 only and holds `[::1]` so it can't be squatted. Checks the peer and the exact Host header. Mutual HMAC handshake: the server proves itself first and the token never crosses the socket ([ADR-0003](docs/decisions/0003-api-server-auth-and-capture-service.md)). Read-only GET, strict input validation, separate rate limits before and after authentication, a connection cap. The API holds no privileges. `scripts/smoke-api.sh` checks this in CI, including against an impostor, and the input handling is fuzzed. Adversary re-test pending |
 | Log tampering, LLM exfiltration | Designed (hash chain, signed exports, sandbox without egress) but **not built yet** |
 
 ## Crypto design
@@ -114,7 +114,11 @@ scripts/fuzz.sh decode 300             # cargo-fuzz a target for 300 s
 
 - **CI** ([`gates.yml`](.github/workflows/gates.yml)) runs on every push: all gates, the loopback smoke test and a fuzz smoke run.
 - **Smoke test** asserts capture works as non-root with only `CAP_NET_RAW`, that root and extra capabilities are refused, and that three tight 20,000-datagram bursts arrive with 0 kernel drops and are all processed.
-- **Red team:** a dedicated adversary agent attacks every milestone ([`docs/security/`](docs/security/)). After six re-tests of stage A, **0 critical and 0 high findings are open**. 11 are fixed, and 11 medium, 8 low and 2 info findings are open and tracked in [`findings.md`](docs/security/findings.md).
+- **Red team:** a dedicated adversary agent attacks every milestone ([`docs/security/`](docs/security/)). All findings are tracked in [`findings.md`](docs/security/findings.md).
+  - **Capture engine (stage A):** after six re-tests, 0 critical and 0 high findings are open.
+  - **Local REST API** ([pentest 2026-11-26](docs/security/pentest-2026-11-26-api.md)): 11 findings, ADV-0034 to ADV-0044 (2 high, 5 medium, 3 low, 1 info). **The API milestone is blocked** until the adversary re-tests them.
+    - Fixes for all 11 are in the tree ([ADR-0003](docs/decisions/0003-api-server-auth-and-capture-service.md)).
+    - None counts as fixed until that re-test confirms it.
 - **Measured capacity** (loopback, release build): 0 kernel drops on 100,000-datagram bursts, ~550k datagrams/s sustained, and 60k new flows/s. Above ~150k new flows/s, drops start and are reported. See [ADR-0001](docs/decisions/0001-stage-a-libpcap-capture.md).
 
 ## Roadmap
