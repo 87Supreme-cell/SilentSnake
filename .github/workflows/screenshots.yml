@@ -33,17 +33,26 @@ jobs:
           persist-credentials: false
 
       - name: Render dashboard, connections and live log on live data
-        run: scripts/screenshot-app.sh
+        run: |
+          touch "$RUNNER_TEMP/render-start"
+          scripts/screenshot-app.sh
 
-      - name: Checksums
-        run: cd docs/proof/screenshots && sha256sum *.png | tee SHA256SUMS
+      - name: Checksums (only freshly rendered pages)
+        run: |
+          cd docs/proof/screenshots
+          for p in dashboard connections log; do
+            [ "$p.png" -nt "$RUNNER_TEMP/render-start" ] || { echo "$p.png was not rendered in this run"; exit 1; }
+          done
+          sha256sum dashboard.png connections.png log.png | tee SHA256SUMS
 
       # Pinned by full commit SHA (actions/upload-artifact v7.0.2, published 2026-10-07).
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: screenshots
           path: |
-            docs/proof/screenshots/*.png
+            docs/proof/screenshots/dashboard.png
+            docs/proof/screenshots/connections.png
+            docs/proof/screenshots/log.png
             docs/proof/screenshots/SHA256SUMS
           retention-days: 7
           if-no-files-found: error

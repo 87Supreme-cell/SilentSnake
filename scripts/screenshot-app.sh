@@ -26,7 +26,12 @@ mkdir -p "$root/$out"
 cleanup() { "$CTR" rm -f -v "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-"$CTR" run -d --name "$name" --user 0:0 --cap-drop=all \
+# Both containers need the same user mapping, so the private XDG volume (token) and the repo
+# bind mount are owned by the same uid 1000 = the host user. Under podman that is keep-id;
+# container root in the API container is only used for setcap and chown.
+userns=(); [ "$CTR" = podman ] && userns=(--userns=keep-id:uid=1000,gid=1000)
+
+"$CTR" run -d --name "$name" ${userns[@]+"${userns[@]}"} --user 0:0 --cap-drop=all \
   --cap-add=NET_RAW --cap-add=SETFCAP --cap-add=SETUID --cap-add=SETGID --cap-add=SETPCAP --cap-add=CHOWN \
   -v /xdg -v "$root:/work$CTR_VOL" -w /work "$devtag" bash -c '
   set -e
@@ -49,16 +54,25 @@ trap cleanup EXIT
 
 sleep 25   # let traffic, flows and per-minute buckets accumulate
 
+# Each page renders to a temporary file and replaces the committed one only if it is a
+# non-empty PNG; any failure stops the script (a swallowed write error once let a stale
+# committed screenshot pass as new).
 for page in dashboard connections log; do
+  rm -f "$root/$out/$page.png.new"
   "$CTR" run --rm --platform linux/amd64 --network "container:$name" --volumes-from "$name" \
-    --user 1000:1000 --security-opt no-new-privileges --cap-drop=all \
+    "${CTR_RUN_USER[@]}" --security-opt no-new-privileges --cap-drop=all \
     -v "$root:/work$CTR_VOL" -w /work/app -e XDG_DATA_HOME=/xdg -e LIBGL_ALWAYS_SOFTWARE=1 \
     "$apptag" bash -c "
+    set -eo pipefail
     Xvfb :99 -screen 0 1360x920x24 -nolisten tcp >/dev/null 2>&1 &
     sleep 1
     DISPLAY=:99 build/linux/x64/release/bundle/silentsnake --page $page >/dev/null 2>&1 &
     sleep 9
-    xwd -root -display :99 -silent | xwdtopnm 2>/dev/null | pnmtopng > /work/$out/$page.png
-    kill %2 %1 2>/dev/null; true"
+    xwd -root -display :99 -silent | xwdtopnm 2>/dev/null | pnmtopng > /work/$out/$page.png.new
+    kill %2 %1 2>/dev/null || true"
+  f="$root/$out/$page.png.new"
+  [ -s "$f" ] && head -c 8 "$f" | od -An -tx1 | tr -d ' \n' | grep -q '^89504e470d0a1a0a$' \
+    || { echo "FAIL: $page screenshot was not rendered" >&2; exit 1; }
+  mv -f "$f" "$root/$out/$page.png"
   echo "wrote $out/$page.png"
 done

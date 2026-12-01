@@ -51,3 +51,6 @@ credentials*
 /docs/proof/screenshots/connections.png
 /docs/proof/screenshots/log.png
 /target/shot-xdg/
+
+# scripts/screenshot-app.sh renders to *.png.new before replacing a screenshot
+*.png.new
