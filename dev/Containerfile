@@ -1,6 +1,11 @@
 # SilentSnake dev container. Every toolchain and tool is pinned by version and SHA-256.
 # Approved pins (Ronin, 2026-11-25). Changing any value here is a dependency update:
 # explicit approval, one PR per update, audit gates re-run (dependencies.json version_policy).
+# Multi-arch (Ronin, 2026-12-01): same versions, with a pinned SHA-256 per architecture, so the
+# container runs natively on x86_64 and arm64 hosts (e.g. podman machine on Apple silicon).
+# Development and gates only: release builds stay x86_64 per release/<target>/Containerfile.
+# Each arm64 hash comes from the project's own checksums file, the same file that also lists
+# the already-pinned amd64 hash. The base digest below is a multi-arch OCI index.
 FROM registry.fedoraproject.org/fedora:45@sha256:92837d4834c1cff45cc2d534b655489b8e536271de1897932117e396cc9980c5
 
 # System packages. Fedora cannot pin exact RPM versions reproducibly (mirrors drop
@@ -19,35 +24,65 @@ ENV PATH=/opt/cargo/bin:/usr/local/go/bin:/opt/go/bin:/opt/tools/bin:$PATH \
     GOPATH=/opt/go GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
     GOSUMDB=sum.golang.org GOPROXY=https://proxy.golang.org
 
+# Set by podman/buildah from the build platform. Anything other than amd64 or arm64 fails.
+ARG TARGETARCH
+
 # Go 1.27.4
-RUN curl -fsSLo /tmp/go.tgz https://go.dev/dl/go1.27.4.linux-amd64.tar.gz \
- && echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  /tmp/go.tgz" | sha256sum -c - \
+RUN case "$TARGETARCH" in \
+      amd64) sum=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 ;; \
+      arm64) sum=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92 ;; \
+      *) echo "unsupported TARGETARCH '$TARGETARCH'" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSLo /tmp/go.tgz "https://go.dev/dl/go1.27.4.linux-${TARGETARCH}.tar.gz" \
+ && echo "$sum  /tmp/go.tgz" | sha256sum -c - \
  && tar -C /usr/local -xzf /tmp/go.tgz && rm /tmp/go.tgz
 
 # Rust 1.99.0 via rustup 1.29.3 (rustup verifies toolchain hashes from the signed channel manifest)
-RUN curl -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init \
- && echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init" | sha256sum -c - \
+RUN case "$TARGETARCH" in \
+      amd64) triple=x86_64-unknown-linux-gnu  sum=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;; \
+      arm64) triple=aarch64-unknown-linux-gnu sum=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;; \
+      *) exit 1 ;; \
+    esac \
+ && curl -fsSLo /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/1.29.3/${triple}/rustup-init" \
+ && echo "$sum  /tmp/rustup-init" | sha256sum -c - \
  && chmod +x /tmp/rustup-init \
  && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.99.0 -c clippy,rustfmt \
  && rm /tmp/rustup-init
 
 # Security tooling: release binaries, SHA-256 cross-checked against each project's checksums file.
-RUN mkdir -p $TOOLS && cd /tmp \
- && curl -fsSLo gl.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
- && echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gl.tgz" | sha256sum -c - \
+RUN case "$TARGETARCH" in \
+      amd64) gl=x64 \
+             gl_sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb \
+             syft_sum=bf52519eb57f675d47c07d43213cb6dff6449f3d6d1147ff6701ed91f44eef0c \
+             cosign_sum=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa \
+             osv_sum=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8 \
+             gosec_sum=3fcce2c4e802ff4169217874602a7df355e9a37bcb6ffaa34b08f3d5f336cdfb \
+             sc_sum=14c081e0f0d05b5a4d4c53fd3d357d4a5af9d20501465fefc9024ee828d3aa5c ;; \
+      arm64) gl=arm64 \
+             gl_sum=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 \
+             syft_sum=aa3d3e07344f590bcce8d31043b752daa76c8a56c2aa34ceeee63c6168152582 \
+             cosign_sum=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 \
+             osv_sum=983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81 \
+             gosec_sum=0867994920453070a5d6a713e35921a3058473e5c3bf777fdd5a2d6f95313fda \
+             sc_sum=ccbdaaf81c37eb246a6063f811ee3b89e02ff042cb068cd1ca73a7377e2f7045 ;; \
+      *) exit 1 ;; \
+    esac \
+ && a="$TARGETARCH" && mkdir -p $TOOLS && cd /tmp \
+ && curl -fsSLo gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_${gl}.tar.gz" \
+ && echo "$gl_sum  gl.tgz" | sha256sum -c - \
  && tar -xzf gl.tgz -C $TOOLS gitleaks \
- && curl -fsSLo syft.tgz https://github.com/anchore/syft/releases/download/v1.57.1/syft_1.57.1_linux_amd64.tar.gz \
- && echo "bf52519eb57f675d47c07d43213cb6dff6449f3d6d1147ff6701ed91f44eef0c  syft.tgz" | sha256sum -c - \
+ && curl -fsSLo syft.tgz "https://github.com/anchore/syft/releases/download/v1.57.1/syft_1.57.1_linux_${a}.tar.gz" \
+ && echo "$syft_sum  syft.tgz" | sha256sum -c - \
  && tar -xzf syft.tgz -C $TOOLS syft \
- && curl -fsSLo $TOOLS/cosign https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-amd64 \
- && echo "424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa  $TOOLS/cosign" | sha256sum -c - \
- && curl -fsSLo $TOOLS/osv-scanner https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 \
- && echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $TOOLS/osv-scanner" | sha256sum -c - \
- && curl -fsSLo gosec.tgz https://github.com/securego/gosec/releases/download/v2.30.0/gosec_2.30.0_linux_amd64.tar.gz \
- && echo "3fcce2c4e802ff4169217874602a7df355e9a37bcb6ffaa34b08f3d5f336cdfb  gosec.tgz" | sha256sum -c - \
+ && curl -fsSLo $TOOLS/cosign "https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-${a}" \
+ && echo "$cosign_sum  $TOOLS/cosign" | sha256sum -c - \
+ && curl -fsSLo $TOOLS/osv-scanner "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_${a}" \
+ && echo "$osv_sum  $TOOLS/osv-scanner" | sha256sum -c - \
+ && curl -fsSLo gosec.tgz "https://github.com/securego/gosec/releases/download/v2.30.0/gosec_2.30.0_linux_${a}.tar.gz" \
+ && echo "$gosec_sum  gosec.tgz" | sha256sum -c - \
  && tar -xzf gosec.tgz -C $TOOLS gosec \
- && curl -fsSLo sc.tgz https://github.com/dominikh/go-tools/releases/download/2026.2.2/staticcheck_linux_amd64.tar.gz \
- && echo "14c081e0f0d05b5a4d4c53fd3d357d4a5af9d20501465fefc9024ee828d3aa5c  sc.tgz" | sha256sum -c - \
+ && curl -fsSLo sc.tgz "https://github.com/dominikh/go-tools/releases/download/2026.2.2/staticcheck_linux_${a}.tar.gz" \
+ && echo "$sc_sum  sc.tgz" | sha256sum -c - \
  && tar -xzf sc.tgz -C /tmp && mv /tmp/staticcheck/staticcheck $TOOLS/ \
  && chmod 0755 $TOOLS/* && rm -rf /tmp/*
 
