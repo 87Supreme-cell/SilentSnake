@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Screenshots of the real app on real data (CLAUDE.md section 8: refresh them whenever the UI
-# changes). Runs silentsnake-api + the capture engine in the dev container (uid 1000, only
-# CAP_NET_RAW), generates some ordinary traffic (DNS + HTTPS to a few public sites, plus
-# loopback), and renders the Linux app under Xvfb in the app container, which shares the API
-# container's network namespace so it reaches 127.0.0.1:8765.
+# changes). The deployment model of ADR-0003 decision 2, as in scripts/smoke-api.sh:
+#   - API container (dev image): as container root, grant the capture binary CAP_NET_RAW with
+#     setcap (the admin's one-time step), then drop to uid 1000 with capsh and run
+#     silentsnake-api, which holds no capability. Generates ordinary traffic (DNS + HTTPS to a
+#     few public sites, plus loopback).
+#   - App container (Flutter image, linux/amd64): shares the API container's network
+#     namespace (so it reaches 127.0.0.1:8765) and its private XDG volume (so it can read the
+#     token and run the handshake), and renders the Linux app under Xvfb.
 #   scripts/screenshot-app.sh [outdir]      default: docs/proof/screenshots
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+. "$root/scripts/lib/container.sh"
 out="${1:-docs/proof/screenshots}"
 devtag="silentsnake-dev:$(sha256sum "$root/dev/Containerfile" | cut -c1-12)"
 apptag="silentsnake-app:$(sha256sum "$root/dev/flutter/Containerfile" | cut -c1-12)"
@@ -15,32 +20,39 @@ name="silentsnake-shot-$$"
 "$root/scripts/dev.sh" bash -c '
   cargo build --release --locked -q -p silentsnake-capture
   cd services && go build -trimpath -o /work/target/silentsnake-api ./api'
-"$root/scripts/app.sh" bash -c 'flutter build linux --release >/dev/null'
+"$root/scripts/app.sh" bash -c 'flutter pub get --enforce-lockfile >/dev/null && flutter build linux --release >/dev/null'
 
-xdg="target/shot-xdg"
-rm -rf "${root:?}/$xdg" && mkdir -p "$root/$xdg" "$root/$out" && chmod 700 "$root/$xdg"
-cleanup() { podman rm -f "$name" >/dev/null 2>&1 || true; rm -rf "${root:?}/$xdg"; }
+mkdir -p "$root/$out"
+cleanup() { "$CTR" rm -f -v "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-podman run -d --name "$name" --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
-  --security-opt no-new-privileges --cap-drop=all --cap-add=NET_RAW \
-  -v "$root:/work:Z" -w /work -e XDG_DATA_HOME="/work/$xdg" "$devtag" bash -c '
-  target/silentsnake-api --capture-bin target/release/silentsnake-capture --interface any &
-  sleep 2
-  while true; do
-    for u in https://example.com https://www.wikipedia.org https://github.com https://www.kernel.org; do
-      curl -s -o /dev/null --max-time 5 "$u" || true
-    done
-    for i in 1 2 3; do echo x > /dev/udp/127.0.0.1/9; done
-    sleep 3
-  done' >/dev/null
+"$CTR" run -d --name "$name" --user 0:0 --cap-drop=all \
+  --cap-add=NET_RAW --cap-add=SETFCAP --cap-add=SETUID --cap-add=SETGID --cap-add=SETPCAP --cap-add=CHOWN \
+  -v /xdg -v "$root:/work$CTR_VOL" -w /work "$devtag" bash -c '
+  set -e
+  B=/opt/silentsnake
+  mkdir -p "$B" && cp target/silentsnake-api target/release/silentsnake-capture "$B/"
+  chmod 0755 "$B" "$B"/*
+  setcap cap_net_raw=ep "$B/silentsnake-capture"
+  chown 1000:1000 /xdg && chmod 0700 /xdg
+  exec capsh --drop=cap_setfcap,cap_setuid,cap_setgid,cap_setpcap,cap_chown --inh= --user=dev -- -c "
+    export XDG_DATA_HOME=/xdg
+    $B/silentsnake-api --capture-bin $B/silentsnake-capture --interface any &
+    sleep 2
+    while true; do
+      for u in https://example.com https://www.wikipedia.org https://github.com https://www.kernel.org; do
+        curl -s -o /dev/null --max-time 5 \"\$u\" || true
+      done
+      for i in 1 2 3; do echo x > /dev/udp/127.0.0.1/9; done
+      sleep 3
+    done"' >/dev/null
 
 sleep 25   # let traffic, flows and per-minute buckets accumulate
 
 for page in dashboard connections log; do
-  podman run --rm --network "container:$name" --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
-    --security-opt no-new-privileges --cap-drop=all \
-    -v "$root:/work:Z" -w /work/app -e XDG_DATA_HOME="/work/$xdg" -e LIBGL_ALWAYS_SOFTWARE=1 \
+  "$CTR" run --rm --platform linux/amd64 --network "container:$name" --volumes-from "$name" \
+    --user 1000:1000 --security-opt no-new-privileges --cap-drop=all \
+    -v "$root:/work$CTR_VOL" -w /work/app -e XDG_DATA_HOME=/xdg -e LIBGL_ALWAYS_SOFTWARE=1 \
     "$apptag" bash -c "
     Xvfb :99 -screen 0 1360x920x24 -nolisten tcp >/dev/null 2>&1 &
     sleep 1
