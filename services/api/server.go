@@ -1,43 +1,55 @@
 package main
 
 import (
-	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
 	maxStreams   = 4
-	rateBurst    = 40
+	rateBurst    = 40 // authenticated sessions (ADV-0036: never spent by unauthenticated requests)
 	ratePerSec   = 20
+	preAuthBurst = 20 // handshake requests and every request without a valid session
+	preAuthRate  = 10
 	maxListLimit = 500
+	// streamWriteTimeout bounds each SSE write (ADV-0041).
+	streamWriteTimeout = 10 * time.Second
 )
 
-// Server is the local REST API (docs/api/rest-api.md): GET only, 127.0.0.1 only,
-// bearer-token auth, strict query validation, a global rate limit.
+// Server is the local REST API (docs/api/rest-api.md): GET only, 127.0.0.1 only, mutual
+// HMAC handshake then session bearers (auth.go), strict query validation, and two rate-limit
+// buckets so unauthenticated traffic cannot starve authenticated clients (ADV-0036).
 type Server struct {
 	State   *State
 	Hub     *Hub
-	Token   []byte
 	Port    int
+	auth    *authStore
 	streams chan struct{}
-	limiter *tokenBucket
+	limiter *tokenBucket // authenticated requests only
+	preAuth *tokenBucket // handshake and rejected requests
 }
 
 func NewServer(st *State, hub *Hub, token []byte, port int) *Server {
-	return &Server{State: st, Hub: hub, Token: token, Port: port,
+	return &Server{State: st, Hub: hub, Port: port,
+		auth:    newAuthStore(token, time.Now),
 		streams: make(chan struct{}, maxStreams),
-		limiter: newTokenBucket(rateBurst, ratePerSec, time.Now)}
+		limiter: newTokenBucket(rateBurst, ratePerSec, time.Now),
+		preAuth: newTokenBucket(preAuthBurst, preAuthRate, time.Now)}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/auth/challenge", s.authChallenge)
+	mux.HandleFunc("GET /v1/auth/session", s.authSession)
 	mux.HandleFunc("GET /v1/health", s.health)
 	mux.HandleFunc("GET /v1/overview", s.overview)
 	mux.HandleFunc("GET /v1/connections", s.connections)
@@ -56,13 +68,23 @@ func fail(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-// guard applies, in order: loopback peer, Host header (DNS-rebinding defence), method,
-// rate limit, bearer token. Every rejection is a plain JSON error with no detail on the token.
+// reject is fail plus `Connection: close`, so a rejected client cannot hold an idle
+// keep-alive connection (ADV-0037).
+func reject(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Connection", "close")
+	fail(w, code, msg)
+}
+
+// guard applies, in order: loopback peer, Host header (DNS-rebinding defence; the literal
+// 127.0.0.1 only, ADV-0034), method, then authentication and rate limiting:
+//   - /v1/auth/* (the handshake) spends the pre-auth bucket;
+//   - a valid session spends the authenticated bucket;
+//   - anything else spends the pre-auth bucket and is refused.
+//
+// So unauthenticated traffic can delay new logins but never starves an existing session.
+// Every rejection is a plain JSON error with no detail on the credentials.
 func (s *Server) guard(next http.Handler) http.Handler {
-	hosts := map[string]bool{
-		fmt.Sprintf("127.0.0.1:%d", s.Port): true,
-		fmt.Sprintf("localhost:%d", s.Port): true,
-	}
+	wantHost := fmt.Sprintf("127.0.0.1:%d", s.Port)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
@@ -70,16 +92,42 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsLoopback() || ip.To4() == nil {
-			fail(w, http.StatusForbidden, "only 127.0.0.1 may connect")
+			reject(w, http.StatusForbidden, "only 127.0.0.1 may connect")
 			return
 		}
-		if !hosts[r.Host] {
-			fail(w, http.StatusForbidden, "unexpected Host header")
+		// An absolute-form target (GET http://host/...) overrides the Host header in Go, so it
+		// is refused outright; browsers never send it to an origin server (ADV-0044 1).
+		if r.URL.Host != "" || !strings.HasPrefix(r.RequestURI, "/") {
+			reject(w, http.StatusBadRequest, "absolute-form request targets are not accepted")
+			return
+		}
+		if r.Host != wantHost {
+			reject(w, http.StatusForbidden, "unexpected Host header")
 			return
 		}
 		if r.Method != http.MethodGet {
 			h.Set("Allow", "GET")
-			fail(w, http.StatusMethodNotAllowed, "read-only API: GET only")
+			reject(w, http.StatusMethodNotAllowed, "read-only API: GET only")
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/auth/") {
+			if !s.preAuth.Allow() {
+				h.Set("Retry-After", "1")
+				reject(w, http.StatusTooManyRequests, "rate limit exceeded")
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || !s.auth.Valid(bearer) {
+			if !s.preAuth.Allow() {
+				h.Set("Retry-After", "1")
+				reject(w, http.StatusTooManyRequests, "rate limit exceeded")
+				return
+			}
+			h.Set("WWW-Authenticate", `SilentSnake-HMAC realm="silentsnake"`)
+			reject(w, http.StatusUnauthorized, "missing or invalid session")
 			return
 		}
 		if !s.limiter.Allow() {
@@ -87,15 +135,56 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			fail(w, http.StatusTooManyRequests, "rate limit exceeded")
 			return
 		}
-		const prefix = "Bearer "
-		auth := r.Header.Get("Authorization")
-		if len(auth) <= len(prefix) || auth[:len(prefix)] != prefix ||
-			subtle.ConstantTimeCompare([]byte(auth[len(prefix):]), s.Token) != 1 {
-			h.Set("WWW-Authenticate", `Bearer realm="silentsnake"`)
-			fail(w, http.StatusUnauthorized, "missing or invalid token")
-			return
-		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+// authChallenge: step 1 of the handshake (auth.go). The server proves itself first.
+func (s *Server) authChallenge(w http.ResponseWriter, r *http.Request) {
+	q, err := query(r, "client_nonce")
+	if err != nil {
+		reject(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cn, ok := decodeHex32(q.Get("client_nonce"))
+	if !ok {
+		reject(w, http.StatusBadRequest, "client_nonce must be 64 lowercase hex characters")
+		return
+	}
+	sn, proof, err := s.auth.Challenge(cn)
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		reject(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"server_nonce": hex.EncodeToString(sn[:]),
+		"server_proof": hex.EncodeToString(proof),
+		"expires_in_s": int(nonceTTL / time.Second),
+	})
+}
+
+// authSession: step 2. The client proves itself and receives a session bearer.
+func (s *Server) authSession(w http.ResponseWriter, r *http.Request) {
+	if _, err := query(r); err != nil {
+		reject(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sn, proof, ok := parseHMACAuth(r.Header.Get("Authorization"))
+	if !ok {
+		w.Header().Set("WWW-Authenticate", `SilentSnake-HMAC realm="silentsnake"`)
+		reject(w, http.StatusUnauthorized, "missing or malformed SilentSnake-HMAC authorization")
+		return
+	}
+	bearer, err := s.auth.Open(sn, proof)
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", `SilentSnake-HMAC realm="silentsnake"`)
+		reject(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":    bearer,
+		"idle_ttl_s": int(sessionIdleTTL / time.Second),
 	})
 }
 
@@ -115,6 +204,9 @@ func query(r *http.Request, allowed ...string) (url.Values, error) {
 		}
 		if len(v) != 1 {
 			return nil, fmt.Errorf("parameter %q given more than once", k)
+		}
+		if v[0] == "" { // absent means default; empty is not absent (ADV-0044 3)
+			return nil, fmt.Errorf("parameter %q is empty", k)
 		}
 	}
 	return q, nil
@@ -209,11 +301,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusTooManyRequests, "too many open streams")
 		return
 	}
-	fl, ok := w.(http.Flusher)
-	if !ok {
-		fail(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
+	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	sub := s.Hub.Subscribe()
@@ -228,11 +316,15 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		}
 		wmu.Lock()
 		defer wmu.Unlock()
+		// ADV-0041: a client that stops reading loses its slot after streamWriteTimeout
+		// instead of holding it forever. The overview event every second is the heartbeat.
+		if err := rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return false
+		}
 		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
 			return false
 		}
-		fl.Flush()
-		return true
+		return rc.Flush() == nil
 	}
 	if !send("overview", s.State.Overview()) {
 		return

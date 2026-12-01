@@ -1,17 +1,49 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
 
 import 'models.dart';
 
-/// Client for the local REST API. Talks only to 127.0.0.1:8765 and reads the bearer token
-/// from the file the API created ($XDG_DATA_HOME/silentsnake/config/api-token).
+const _labelServer = 'silentsnake.api/1 server';
+const _labelClient = 'silentsnake.api/1 client';
+
+/// HMAC-SHA256(key, label || 0x00 || a || b), as in services/api/auth.go.
+List<int> authMac(List<int> key, String label, List<int> a, List<int> b) =>
+    Hmac(sha256, key).convert([...ascii.encode(label), 0, ...a, ...b]).bytes;
+
+/// Constant-time comparison, so checking the server's proof leaks no timing.
+bool constantTimeEquals(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff == 0;
+}
+
+String _hex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+
+List<int>? _unhex(Object? s) {
+  if (s is! String || s.length != 64 || !RegExp(r'^[0-9a-f]{64}$').hasMatch(s)) return null;
+  return [for (var i = 0; i < 64; i += 2) int.parse(s.substring(i, i + 2), radix: 16)];
+}
+
+/// Client for the local REST API (docs/api/rest-api.md). Talks only to the literal
+/// 127.0.0.1:8765, never "localhost" (ADV-0034). The long-term token in
+/// $XDG_DATA_HOME/silentsnake/config/api-token is an HMAC key only: it never leaves this
+/// process. The server must prove it knows the token before this client sends anything
+/// derived from it; if the proof fails, the client stops and raises [ApiImpostorException].
 class ApiClient {
-  ApiClient({this.host = '127.0.0.1', this.port = 8765});
-  final String host;
+  ApiClient({this.port = 8765});
+  static const host = '127.0.0.1';
   final int port;
   final HttpClient _http = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+  final Random _rng = Random.secure();
   String? _token;
+  String? _session;
 
   static String tokenPath() {
     final env = Platform.environment;
@@ -37,26 +69,65 @@ class ApiClient {
   Uri _uri(String path, [Map<String, String>? q]) =>
       Uri(scheme: 'http', host: host, port: port, path: path, queryParameters: q);
 
-  Future<HttpClientResponse> _get(String path, [Map<String, String>? q]) async {
-    final token = await _loadToken();
+  Future<HttpClientResponse> _send(String path, Map<String, String>? q, String? authorization) async {
     final HttpClientRequest req;
     try {
       req = await _http.getUrl(_uri(path, q));
     } on SocketException {
       throw ApiException('Cannot reach the SilentSnake API on $host:$port. Is silentsnake-api running?');
     }
-    req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-    final res = await req.close();
+    if (authorization != null) req.headers.set(HttpHeaders.authorizationHeader, authorization);
+    return req.close();
+  }
+
+  Future<Json> _readJson(HttpClientResponse res) async {
+    final body = await res.transform(utf8.decoder).join();
+    if (res.statusCode != HttpStatus.ok) throw ApiException('API error ${res.statusCode}: $body');
+    final v = jsonDecode(body);
+    if (v is! Map<String, Object?>) throw const ApiException('unexpected response');
+    return v;
+  }
+
+  /// The handshake (services/api/auth.go). Returns a session bearer.
+  Future<String> _login() async {
+    final key = ascii.encode(await _loadToken());
+    final cn = List<int>.generate(32, (_) => _rng.nextInt(256));
+    final c = await _readJson(await _send('/v1/auth/challenge', {'client_nonce': _hex(cn)}, null));
+    final sn = _unhex(c['server_nonce']);
+    final proof = _unhex(c['server_proof']);
+    if (sn == null || proof == null || !constantTimeEquals(proof, authMac(key, _labelServer, cn, sn))) {
+      // Only now is it certain the peer is not the real API. Nothing secret was sent.
+      throw const ApiImpostorException();
+    }
+    final cp = _hex(authMac(key, _labelClient, sn, cn));
+    final res = await _send('/v1/auth/session', null, 'SilentSnake-HMAC nonce=${_hex(sn)}, proof=$cp');
     if (res.statusCode == HttpStatus.unauthorized) {
-      _token = null; // the API may have been re-initialised; re-read next time
       await res.drain<void>();
-      throw const ApiException('The API rejected the token');
+      _token = null; // the token file may have been replaced; re-read next time
+      throw const ApiException('The API rejected this client (token mismatch)');
     }
-    if (res.statusCode != HttpStatus.ok) {
-      final body = await res.transform(utf8.decoder).join();
-      throw ApiException('API error ${res.statusCode}: $body');
+    final s = (await _readJson(res))['session'];
+    if (_unhex(s) == null) throw const ApiException('unexpected session from the API');
+    return _session = s as String;
+  }
+
+  Future<HttpClientResponse> _get(String path, [Map<String, String>? q]) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final session = _session ?? await _login();
+      final res = await _send(path, q, 'Bearer $session');
+      if (res.statusCode == HttpStatus.unauthorized) {
+        // Session expired or the API restarted: log in again once.
+        await res.drain<void>();
+        _session = null;
+        continue;
+      }
+      if (res.statusCode != HttpStatus.ok) {
+        final body = await res.transform(utf8.decoder).join();
+        throw ApiException('API error ${res.statusCode}: $body');
+      }
+      return res;
     }
-    return res;
+    throw const ApiException('The API rejected the session twice');
   }
 
   Future<Json> getJson(String path, [Map<String, String>? q]) async {
@@ -102,4 +173,14 @@ class ApiException implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+/// The process on 127.0.0.1:8765 could not prove it knows the API token: it is not the
+/// SilentSnake API (for example another user squatting the port while the API is down).
+class ApiImpostorException extends ApiException {
+  const ApiImpostorException()
+    : super(
+        'SECURITY ALERT: the service on 127.0.0.1:8765 is not the SilentSnake API '
+        '(it failed the handshake). Nothing was sent to it. Check what is listening on that port.',
+      );
 }

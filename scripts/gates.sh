@@ -16,6 +16,8 @@ exec "$root/scripts/dev.sh" bash -c '
   step "fuzz workspace"; (cd fuzz && cargo deny check && cargo audit)
   step "gofmt";          (cd services && test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; })
   step "go vet";         (cd services && go vet ./...)
+  step "staticcheck";    (cd services && staticcheck ./...)
+  step "gosec";          (cd services && gosec -quiet ./...)   # by-design cases carry #nosec with a reason (ADV-0040)
   step "go test -race";  (cd services && go test -race -count=1 ./...)
   step "go fuzz (10 s)"; (cd services && go test -run=^$ -fuzz=FuzzQueryValidation -fuzztime=10s ./api)
   step "govulncheck";    (cd services && govulncheck ./...)
